@@ -39,13 +39,14 @@ class LimitWraperFactory(object):
         return LimitWrapper(self.limiter, limits.parse(limit), *args)
 
     def is_subject_to_rate_limits(self, ip):
-        return False if utils.is_exempt_from_ratelimits(ip) else not (self.storage.get(f'exempt-{ip}') > 0)
+        return False if utils.is_exempt_from_ratelimits(ip) else not (self.storage.get(f'exempt-{utils.normalize_ip(ip)}') > 0)
 
     def exempt_ip_from_ratelimits(self, ip):
         # Clearing the key first restarts its window: the exemption slides
         # forward on every successful authentication.
-        self.storage.clear(f'exempt-{ip}')
-        self.storage.incr(f'exempt-{ip}', app.config["AUTH_RATELIMIT_EXEMPTION_LENGTH"])
+        key = f'exempt-{utils.normalize_ip(ip)}'
+        self.storage.clear(key)
+        self.storage.incr(key, app.config["AUTH_RATELIMIT_EXEMPTION_LENGTH"])
 
     def should_rate_limit_ip(self, ip):
         limiter = self.get_limiter(app.config["AUTH_RATELIMIT_IP"], 'auth-ip')
@@ -66,7 +67,14 @@ class LimitWraperFactory(object):
 
     def should_rate_limit_user(self, username, ip, device_cookie=None, device_cookie_name=None):
         limiter = self.get_limiter(app.config["AUTH_RATELIMIT_USER"], 'auth-user')
-        is_rate_limited = self.is_subject_to_rate_limits(ip) and not limiter.test(device_cookie if device_cookie_name == username else username)
+        # Mailbox lookup is case-insensitive, so all spellings of an address
+        # must share the same account-level guessing budget.
+        username = username.lower()
+        has_matching_device_cookie = (
+            device_cookie_name is not None
+            and device_cookie_name.lower() == username
+        )
+        is_rate_limited = self.is_subject_to_rate_limits(ip) and not limiter.test(device_cookie if has_matching_device_cookie else username)
         if is_rate_limited:
             app.logger.warning(f'Authentication attempt from {ip} for {username} has been rate-limited.')
         return is_rate_limited
@@ -74,11 +82,16 @@ class LimitWraperFactory(object):
     def rate_limit_user(self, username, ip, device_cookie=None, device_cookie_name=None, password=''):
         limiter = self.get_limiter(app.config["AUTH_RATELIMIT_USER"], 'auth-user')
         if self.is_subject_to_rate_limits(ip):
+            username = username.lower()
+            has_matching_device_cookie = (
+                device_cookie_name is not None
+                and device_cookie_name.lower() == username
+            )
             truncated_password = hmac.new(bytearray(username, 'utf-8'), bytearray(password, 'utf-8'), 'sha256').hexdigest()[-6:]
             if password and (self.storage.get(f'dedup2-{username}-{truncated_password}') > 0):
                 return
             self.storage.incr(f'dedup2-{username}-{truncated_password}', limits.parse(app.config['AUTH_RATELIMIT_USER']).GRANULARITY.seconds)
-            limiter.hit(device_cookie if device_cookie_name == username else username)
+            limiter.hit(device_cookie if has_matching_device_cookie else username)
             self.rate_limit_ip(ip, username)
 
     """ Device cookies as described on:

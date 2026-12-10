@@ -52,8 +52,13 @@ services:
     volumes:
       - "/mailu/mail:/mail"
       - "/mailu/overrides:/overrides"
+    tmpfs:
+      - /mail/usr:rw,nosuid,nodev,exec,size=128m
     depends_on:
-      - front
+      front:
+        condition: service_started
+      admin:
+        condition: service_healthy
 
   smtp:
     image: ${DOCKER_ORG:-mailu}/${DOCKER_PREFIX:-}postfix:${MAILU_VERSION:-local}
@@ -82,7 +87,7 @@ services:
     volumes:
       - "/mailu/filter:/var/lib/rspamd"
       - "/mailu/dkim:/dkim"
-      - "/mailu/overrides/rspamd:/etc/rspamd/override.d"
+      - "./overrides/rspamd:/etc/rspamd/override.d:ro"
     depends_on:
       - front
       - antivirus
@@ -90,7 +95,7 @@ services:
 
   # Optional services
   antivirus:
-    image: clamav/clamav-debian:1.4_base
+    image: clamav/clamav-debian:1.5.5_base
     restart: always
     logging:
       driver: journald

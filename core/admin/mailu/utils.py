@@ -22,6 +22,7 @@ import hmac
 import secrets
 import string
 import time
+from threading import Lock
 from tld import get_tld
 from tld import exceptions as tld_exceptions
 
@@ -34,13 +35,15 @@ import flask_login
 import flask_migrate
 import flask_babel
 import ipaddress
+from ipaddress import IPv4Address, IPv6Address
+
 import redis
 from wonderwords import RandomWord
 
 from datetime import datetime, timedelta
 from flask.sessions import SessionMixin, SessionInterface
 from itsdangerous.encoding import want_bytes
-from werkzeug.datastructures import CallbackDict
+from werkzeug.datastructures import Accept, CallbackDict, LanguageAccept
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 # Login configuration
@@ -50,19 +53,33 @@ login.login_view = "sso.login"
 @login.unauthorized_handler
 def handle_needs_login():
     """ redirect unauthorized requests to login page """
-    return flask.redirect(
-        flask.url_for('sso.login', url=flask.request.url)
-    )
+    from mailu import signin
+    signin.remember(flask.request.full_path.rstrip('?'))
+    return flask.redirect(flask.url_for('sso.login'))
 
 # DNS stub configured to do DNSSEC enabled queries
 resolver = dns.resolver.Resolver()
 resolver.use_edns(0, dns.flags.DO, 1232)
 resolver.flags = dns.flags.AD | dns.flags.RD
 
+DEMO_ACCOUNT_EMAIL = 'admin@test.mailu.io'
+DEMO_ACCOUNT_NOTICE = (
+    'Password changes and passkey creation are disabled for this user on the '
+    'demo server. You can create other users to try these features.'
+)
+
+
+def is_demo_account(user):
+    return user.email == DEMO_ACCOUNT_EMAIL
+
 
 def is_valid_localpart(localpart):
-    """Validate an RFC 5321/6531 dot-atom local-part."""
+    """Validate a local-part that can be used safely in mailbox paths."""
     if not isinstance(localpart, str) or not localpart:
+        return False
+    # The local-part is a component of Dovecot's mailbox home path. Allowing a
+    # slash here can make distinct email addresses resolve to the same path.
+    if '/' in localpart:
         return False
     try:
         if any(len(candidate.encode('utf-8')) > 64
@@ -118,21 +135,28 @@ def has_dane_record(domain, timeout=10):
 # Rate limiter
 limiter = limiter.LimitWraperFactory()
 
+def normalize_ip(ip) -> IPv4Address | IPv6Address:
+    # Dual-stack listeners see IPv4 clients as IPv4-mapped IPv6 addresses (::ffff:a.b.c.d)
+    addr = ipaddress.ip_address(ip)
+    if addr.version == 6 and addr.ipv4_mapped:
+        return addr.ipv4_mapped
+    return addr
+
 def extract_network_from_ip(ip):
-    n = ipaddress.ip_network(ip)
+    n = ipaddress.ip_network(str(normalize_ip(ip)))
     if n.version == 4:
         return str(n.supernet(prefixlen_diff=(32-app.config["AUTH_RATELIMIT_IP_V4_MASK"])).network_address)
     else:
         return str(n.supernet(prefixlen_diff=(128-app.config["AUTH_RATELIMIT_IP_V6_MASK"])).network_address)
 
 def is_exempt_from_ratelimits(ip):
-    ip = ipaddress.ip_address(ip)
+    ip = normalize_ip(ip)
     return any(ip in cidr for cidr in app.config['AUTH_RATELIMIT_EXEMPTION'])
 
 def is_ip_in_subnet(ip, subnets=[]):
     if isinstance(subnets, str):
         subnets = [subnets]
-    ip = ipaddress.ip_address(ip)
+    ip = normalize_ip(ip)
     try:
         return any(ip in cidr for cidr in [ipaddress.ip_network(subnet, strict=False) for subnet in subnets])
     except:
@@ -142,13 +166,54 @@ def is_ip_in_subnet(ip, subnets=[]):
 # Application translation
 babel = flask_babel.Babel()
 
+def _browser_locale():
+    """Resolve each language range before comparing client preferences."""
+    translations = app.config.translations
+    languages = []
+    for language, quality in flask.request.accept_languages:
+        parts = language.lower().replace('_', '-').split('-')
+        if parts[0] == 'zh':
+            if len(parts) == 1 and quality == 0:
+                # Reject both scripts for a blanket Chinese exclusion.
+                languages.append(('zh_Hant', 0))
+            # An explicit script takes precedence over the region.
+            script = parts[1] if len(parts) > 1 and len(parts[1]) == 4 else None
+            region_index = 2 if script else 1
+            region = parts[region_index] if len(parts) > region_index else None
+            traditional = script == 'hant' or (script != 'hans' and region in ('tw', 'hk', 'mo'))
+            language = 'zh_Hant' if traditional else 'zh'
+        elif language != '*':
+            language = LanguageAccept([(language, 1)]).best_match(translations) or language
+        languages.append((language, quality))
+
+    accepted = Accept(languages)
+    # Preserve header order for equal weights; wildcard matches retain server order.
+    candidates = dict.fromkeys(language for language, _ in accepted if language in translations)
+    candidates.update(dict.fromkeys(translations))
+    # Ranges have already been resolved. Avoid a second primary-language fallback
+    # that could select a different Chinese script or revive a q=0 exclusion.
+    return accepted.best_match(candidates) or app.config['BABEL_DEFAULT_LOCALE']
+
+
+def get_locale_name(locale=None):
+    """Return the native language name, distinguishing the Chinese scripts."""
+    language = str(locale or get_locale())
+    if language == 'zh':
+        return '简体中文'
+    if language == 'zh_Hant':
+        return '繁體中文'
+    return app.config.translations[language].get_language_name().title()
+
+
 def get_locale():
     """ selects locale for translation """
     if not app.config['SESSION_COOKIE_NAME'] in flask.request.cookies:
-        return flask.request.accept_languages.best_match(app.config.translations.keys())
+        return _browser_locale()
     language = flask.session.get('language')
+    if language == 'zh_Hant_TW':
+        language = flask.session['language'] = 'zh_Hant'
     if not language in app.config.translations:
-        language = flask.request.accept_languages.best_match(app.config.translations.keys())
+        language = _browser_locale()
         flask.session['language'] = language
     return language
 
@@ -193,6 +258,11 @@ class RedisStore:
         else:
             self.redis.set(key, value)
 
+    def put_if_exists(self, key, value, ttl=None):
+        """ Update an item only if it has not been deleted. """
+        options = {'ex': int(ttl)} if ttl else {}
+        return self.redis.set(key, value, xx=True, **options)
+
     def delete(self, key):
         """ delete item from store. """
         self.redis.delete(key)
@@ -208,21 +278,35 @@ class DictStore:
 
     def __init__(self):
         self.dict = {}
+        self.lock = Lock()
+
+    @staticmethod
+    def _key(key):
+        """ Keys are bytes, as Redis returns them. """
+        return key.encode() if isinstance(key, str) else key
 
     def get(self, key):
         """ load item from store. """
-        return self.dict[key]
+        return self.dict[self._key(key)]
 
     def put(self, key, value, ttl=None):
         """ save item to store. """
-        self.dict[key] = value
+        self.dict[self._key(key)] = value
 
     def delete(self, key):
         """ delete item from store. """
-        try:
-            del self.dict[key]
-        except KeyError:
-            pass
+        key = self._key(key)
+        with self.lock:
+            self.dict.pop(key, None)
+
+    def put_if_exists(self, key, value, ttl=None):
+        """ Update an item only if it has not been deleted. """
+        key = self._key(key)
+        with self.lock:
+            if key not in self.dict:
+                return False
+            self.dict[key] = value
+            return True
 
     def list(self, prefix=None):
         """ return list of keys starting with prefix """
@@ -310,9 +394,15 @@ class MailuSession(CallbackDict, SessionMixin):
     def save(self):
         """ Save session to store. """
         set_cookie = False
-        # set uid from dict data
-        if self._uid is None:
-            self._uid = self.app.session_config.gen_uid(self.get('_user_id', ''))
+        # Session keys are scoped to the authenticated identity. A browser can
+        # carry a saved anonymous session through login, so refresh the UID
+        # prefix whenever Flask-Login changes _user_id.
+        uid = self.app.session_config.gen_uid(self.get('_user_id', ''))
+        if self._uid != uid:
+            if self._uid is not None:
+                self.delete(clear_token=False)
+                self._sid = None
+            self._uid = uid
 
         # create new session id for new or regenerated sessions and force setting the cookie
         if self._sid is None:
@@ -331,12 +421,16 @@ class MailuSession(CallbackDict, SessionMixin):
         if key != self._key:
             self.delete()
 
-        # save session
-        self.app.session_store.put(
-            key,
-            pickle.dumps(dict(self)),
-            app.config['SESSION_TIMEOUT'],
-        )
+        # A concurrent revocation may have deleted this key since it was
+        # loaded. Do not recreate it when this response finishes.
+        value = pickle.dumps(dict(self))
+        if key == self._key:
+            if not self.app.session_store.put_if_exists(
+                key, value, app.config['SESSION_TIMEOUT']
+            ):
+                return False
+        else:
+            self.app.session_store.put(key, value, app.config['SESSION_TIMEOUT'])
 
         self._key = key
 
@@ -502,9 +596,10 @@ class MailuSessionExtension:
         app = app or flask.current_app
 
         prefix = None if uid is None else app.session_config.gen_uid(uid)
+        keys = app.session_store.list(prefix)
 
         count = 0
-        for key in app.session_store.list(prefix):
+        for key in dict.fromkeys(keys):
             if key not in keep and not key.startswith(b'token-'):
                 app.session_store.delete(key)
                 count += 1

@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile-upstream:1.4.3
+# syntax=docker/dockerfile-upstream:1.29.0
 
 FROM base
 
@@ -33,14 +33,28 @@ RUN set -euxo pipefail \
   ; mkdir -p /run/nginx /conf
 
 # roundcube
-ENV ROUNDCUBE_URL=https://github.com/roundcube/roundcubemail/releases/download/1.6.19/roundcubemail-1.6.19-complete.tar.gz
-ENV CARDDAV_URL=https://github.com/mstilkerich/rcmcarddav/releases/download/v5.1.3/carddav-v5.1.3.tar.gz
+ENV ROUNDCUBE_VERSION=1.6.22
+ENV ROUNDCUBE_URL=https://github.com/roundcube/roundcubemail/releases/download/${ROUNDCUBE_VERSION}/roundcubemail-${ROUNDCUBE_VERSION}-complete.tar.gz
+ENV CARDDAV_VERSION=5.1.5
+ENV CARDDAV_URL=https://github.com/mstilkerich/rcmcarddav/releases/download/v${CARDDAV_VERSION}/carddav-v${CARDDAV_VERSION}.tar.gz
 
-RUN set -euxo pipefail \
+RUN --mount=type=secret,id=github_token,required=false set -euxo pipefail \
+  ; set +x \
   ; cd /var/www \
-  ; curl -sLo /dev/shm/roundcube.tgz ${ROUNDCUBE_URL} \
-  ; curl -sLo /dev/shm/roundcube.tgz.asc ${ROUNDCUBE_URL}.asc \
-  ; gpg --status-fd 1 --verify /dev/shm/roundcube.tgz.asc /dev/shm/roundcube.tgz \
+  ; for attempt in 1 2 3; do \
+      if download-github-asset "${ROUNDCUBE_URL}" /dev/shm/roundcube.tgz \
+        && download-github-asset "${ROUNDCUBE_URL}.asc" /dev/shm/roundcube.tgz.asc \
+        && gpg --status-fd 1 --verify /dev/shm/roundcube.tgz.asc /dev/shm/roundcube.tgz; then \
+        break; \
+      fi; \
+      if [ "$attempt" -eq 3 ]; then \
+        echo "Failed to download and verify Roundcube after 3 attempts" >&2; \
+        exit 1; \
+      fi; \
+      sleep 5; \
+    done \
+  ; download-github-asset "${CARDDAV_URL}" /dev/shm/carddav.tgz \
+  ; set -x \
   ; tar xzf /dev/shm/roundcube.tgz \
   ; curl -sLo /dev/shm/carddav.tgz ${CARDDAV_URL} \
   ; echo "f6c84fcbb7726292f13cdec7cd74bd93cb4241f6f4650e8dde3bca004b39908a  /dev/shm/carddav.tgz" | sha256sum -c \
@@ -57,23 +71,37 @@ RUN set -euxo pipefail \
 
 COPY roundcube/config/config.inc.php /conf/
 COPY roundcube/login/ /var/www/roundcube/plugins/mailu/
-COPY roundcube/config/config.inc.carddav.php /var/www/roundcube/plugins/carddav/config.inc.php
+COPY roundcube/config/config.inc.carddav.php /conf/
 
 # snappymail
 
-ENV SNAPPYMAIL_URL=https://github.com/the-djmaze/snappymail/releases/download/v2.38.2/snappymail-2.38.2.tar.gz
+ENV SNAPPYMAIL_VERSION=3.3.1
+ENV SNAPPYMAIL_URL=https://github.com/the-djmaze/snappymail/releases/download/v${SNAPPYMAIL_VERSION}/snappymail-${SNAPPYMAIL_VERSION}.tar.gz
 
-RUN set -euxo pipefail \
+RUN --mount=type=secret,id=github_token,required=false set -euxo pipefail \
+  ; set +x \
   ; mkdir  /var/www/snappymail \
   ; cd /var/www/snappymail \
-  ; curl -sLo /dev/shm/snappymail.tgz  ${SNAPPYMAIL_URL} \
-  ; curl -sLo /dev/shm/snappymail.tgz.asc  ${SNAPPYMAIL_URL}.asc \
-  ; gpg --status-fd 1 --verify /dev/shm/snappymail.tgz.asc /dev/shm/snappymail.tgz \
+  ; for attempt in 1 2 3; do \
+      if download-github-asset "${SNAPPYMAIL_URL}" /dev/shm/snappymail.tgz \
+        && download-github-asset "${SNAPPYMAIL_URL}.asc" /dev/shm/snappymail.tgz.asc \
+        && gpg --status-fd 1 --verify /dev/shm/snappymail.tgz.asc /dev/shm/snappymail.tgz; then \
+        break; \
+      fi; \
+      if [ "$attempt" -eq 3 ]; then \
+        echo "Failed to download and verify SnappyMail after 3 attempts" >&2; \
+        exit 1; \
+      fi; \
+      sleep 5; \
+    done \
+  ; set -x \
   ; cat /dev/shm/snappymail.tgz | tar xz
 
 # SnappyMail login
 COPY snappymail/login/include.php /var/www/snappymail/
 COPY snappymail/login/sso.php /var/www/snappymail/
+COPY snappymail/plugins/mailu-identities/ /var/www/snappymail/mailu-plugins/mailu-identities/
+COPY snappymail/plugins/mailu-carddav/ /var/www/snappymail/mailu-plugins/mailu-carddav/
 
 # Parsed and moved at startup
 COPY snappymail/defaults/application.ini /defaults/
@@ -89,7 +117,7 @@ RUN set -euxo pipefail \
   ; chmod -R a+rX /var/www/roundcube
 
 # common
-COPY start.py /
+COPY start.py overrides.py /
 COPY php.ini /defaults/
 COPY php-webmail.conf /etc/php84/php-fpm.d/
 COPY nginx-webmail.conf /conf/
@@ -99,8 +127,8 @@ COPY snuffleupagus.rules /etc/snuffleupagus.rules.tpl
 VOLUME /data
 VOLUME /overrides
 
-CMD /start.py
+CMD ["/start.py"]
 
-HEALTHCHECK CMD curl -m3 -f -L http://localhost/ping || exit 1
+HEALTHCHECK CMD /usr/local/bin/supervisor-healthcheck && curl -m3 -f -L http://localhost/ping
 
 RUN echo $VERSION >> /version

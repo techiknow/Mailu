@@ -5,9 +5,12 @@ import os
 import json
 import base64
 import hashlib
+import secrets
+import secrets
+import unicodedata
 
-from datetime import date
-from email.mime import text
+from datetime import date, datetime, timedelta, timezone
+from email.mime import text, multipart
 from itertools import chain
 
 import flask_sqlalchemy
@@ -27,16 +30,50 @@ from sqlalchemy.ext import declarative
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.inspection import inspect
 from sqlalchemy.orm.attributes import flag_modified
+from sqlalchemy.orm import validates
 from werkzeug.utils import cached_property
 
 from mailu import dkim, utils
+
+
+def snappymail_storage_localpart(localpart):
+    """Return the localpart SnappyMail uses as its storage directory name."""
+    return ''.join(
+        '-' if char in '|\\?*<":>+[]/&' or unicodedata.category(char).startswith('C') else char
+        for char in localpart.lower()
+    )
 
 
 # silence AttributeError: module 'bcrypt' has no attribute '__about__'
 logging.getLogger('passlib').setLevel(logging.ERROR)
 
 
-db = flask_sqlalchemy.SQLAlchemy()
+@sqlalchemy.event.listens_for(sqlalchemy.engine.Engine, 'handle_error')
+def _pg8000_integrity_errors(context):
+    """ pg8000 reports only unique violations as IntegrityError; foreign key,
+    not-null and check violations arrive as ProgrammingError. Report every
+    integrity constraint violation (SQLSTATE class 23) as IntegrityError, as
+    the other drivers do, so that callers can handle them.
+    """
+    if context.dialect is None or context.dialect.driver != 'pg8000':
+        return None
+    if isinstance(context.sqlalchemy_exception, sqlalchemy.exc.IntegrityError):
+        return None
+    original = context.original_exception
+    details = original.args[0] if original.args else None
+    if isinstance(details, dict) and str(details.get('C', '')).startswith('23'):
+        return sqlalchemy.exc.IntegrityError(
+            context.statement, context.parameters, original,
+            connection_invalidated=context.is_disconnect,
+        )
+    return None
+
+
+db = flask_sqlalchemy.SQLAlchemy(engine_options={"pool_pre_ping": True})
+
+def _new_dovecot_uid():
+    # Keep virtual mailbox IDs away from the low system-account range.
+    return 100000 + secrets.randbelow(2_000_000_000 - 100000)
 
 
 class IdnaDomain(db.TypeDecorator):
@@ -81,7 +118,7 @@ class CommaSeparatedList(db.TypeDecorator):
     """ Stores a list as a comma-separated string, compatible with Postfix.
     """
 
-    impl = db.String(4096)
+    impl = db.Text
     cache_ok = True
     python_type = list
 
@@ -113,6 +150,13 @@ class JSONEncoded(db.TypeDecorator):
     def process_result_value(self, value, dialect):
         """ decode json to data """
         return json.loads(value) if value else None
+
+class JSONEncodedText(JSONEncoded):
+    """ A json-encoded value without a length limit.
+    """
+
+    impl = db.Text
+    cache_ok = True
 
 class Base(db.Model):
     """ Base class for all models
@@ -170,7 +214,9 @@ class Config(Base):
     """
 
     name = db.Column(db.String(255), primary_key=True, nullable=False)
-    value = db.Column(JSONEncoded)
+    # Some values grow with the number of mailboxes, such as the quarantine
+    # summary state, so they must not be limited to 255 characters.
+    value = db.Column(JSONEncodedText)
 
 
 def _get_managers():
@@ -188,7 +234,10 @@ class Domain(Base):
         backref=db.backref('manager_of'), lazy='dynamic')
     max_users = db.Column(db.Integer, nullable=False, default=-1)
     max_aliases = db.Column(db.Integer, nullable=False, default=-1)
+    # Maximum quota assigned to each mailbox in the domain (0 = unlimited).
     max_quota_bytes = db.Column(db.BigInteger, nullable=False, default=0)
+    # Best-effort aggregate limit across all mailboxes in the domain (0 = unlimited).
+    max_domain_quota_bytes = db.Column(db.BigInteger, nullable=False, default=0)
     signup_enabled = db.Column(db.Boolean, nullable=False, default=False)
     # Anonymous Email Service integration: enable domain to accept API-generated aliases
     anonmail_enabled = db.Column(db.Boolean, nullable=False, default=False)
@@ -196,9 +245,15 @@ class Domain(Base):
     dkim_keys = db.relationship('DkimKey', back_populates='domain', cascade='all, delete-orphan', order_by='DkimKey.selector')
 
     # WebAuthn passkey policy
+    passkey_require_enrollment = db.Column(db.Boolean, nullable=False, default=False)
+    passkey_enforce_aaguid = db.Column(db.Boolean, nullable=False, default=False)
     passkey_aaguid_mode = db.Column(db.String(8), nullable=False, default='allow')
     passkey_aaguids = db.Column(db.Text, nullable=False, default='')
     passkey_require_uv = db.Column(db.Boolean, nullable=False, default=True)
+    passkey_backup_eligible_policy = db.Column(db.String(8), nullable=False, default='optional')
+    passkey_backup_state_policy = db.Column(db.String(8), nullable=False, default='optional')
+    passkey_require_sign_count_increase = db.Column(db.Boolean, nullable=False, default=False)
+    passkey_attestation_policy = db.Column(db.String(8), nullable=False, default='optional')
     passkey_device_bound = db.Column(db.Boolean, nullable=False, default=False)
     passkey_resident_key = db.Column(db.String(16), nullable=False, default='preferred')
 
@@ -264,42 +319,27 @@ class Domain(Base):
 
     @cached_property
     def dns_autoconfig(self):
-        """ return list of auto configuration records (RFC6186) """
-        ports = {int(port.strip()) for port in app.config['PORTS'].split(',')}.union({465, 993})
+        """Return legacy autoconfig aliases and WebDAV discovery records."""
         hostname = app.config['HOSTNAME']
-        protocols = [
-            ('imap', 143, 20),
-            ('pop3', 110, 20),
-            ('submission', 587, 20),
-        ]
-        if app.config['TLS_FLAVOR'] != 'notls':
-            protocols.extend([
-                ('autodiscover', 443, 10),
-                ('submissions', 465, 10),
-                ('imaps', 993, 10),
-                ('pop3s', 995, 10),
-            ])
-
         webdav_records = []
-        if app.config['WEBDAV'] != 'none':
+        if app.config['WEBDAV'] == 'radicale':
             if app.config['TLS_FLAVOR'] == 'notls':
-                protocols.extend([('carddav', 80, 10), ('caldav', 80, 10)])
-                webdav_protocols = ('carddav', 'caldav')
+                webdav_protocols = (('carddav', 80), ('caldav', 80))
             else:
-                protocols.extend([('carddavs', 443, 10), ('caldavs', 443, 10)])
-                webdav_protocols = ('carddavs', 'caldavs')
-            webdav_records = [
-                f'_{proto}._tcp.{idna.encode(self.name.lower()).decode("ascii")}. 600 IN TXT "path=/webdav/"'
-                for proto in webdav_protocols
-            ]
+                webdav_protocols = (('carddavs', 443), ('caldavs', 443))
+            ports = {int(port.strip()) for port in app.config['PORTS'].split(',')}
+            domain = idna.encode(self.name.lower()).decode("ascii")
+            target = idna.encode(hostname.lower()).decode("ascii")
+            for proto, port in webdav_protocols:
+                srv_target = f'10 1 {port} {target}.' if port in ports else '0 0 0 .'
+                webdav_records.append(
+                    f'_{proto}._tcp.{domain}. 600 IN SRV {srv_target}'
+                )
+                webdav_records.append(
+                    f'_{proto}._tcp.{domain}. 600 IN TXT "path=/webdav/"'
+                )
 
-        srv_records = [
-            f'_{proto}._tcp.{idna.encode(self.name.lower()).decode("ascii")}. 600 IN SRV {prio} 1 {port} {idna.encode(hostname.lower()).decode("ascii")}.' if port in ports else f'_{proto}._tcp.{idna.encode(self.name.lower()).decode("ascii")}. 600 IN SRV 0 0 0 .'
-            for proto, port, prio
-            in protocols
-        ]
-
-        return srv_records + webdav_records + [
+        return webdav_records + [
             f'autoconfig.{idna.encode(self.name.lower()).decode("ascii")}. 600 IN CNAME {idna.encode(hostname.lower()).decode("ascii")}.',
             f'autodiscover.{idna.encode(self.name.lower()).decode("ascii")}. 600 IN CNAME {idna.encode(hostname.lower()).decode("ascii")}.'
         ]
@@ -351,11 +391,38 @@ class Domain(Base):
         self.dkim_keys.append(key)
         return key
 
-    def has_email(self, localpart):
-        """ checks if localpart is configured for domain """
+    def has_email(self, localpart, safe=True):
+        """Check whether an address is used or reserved in this domain."""
         localpart = localpart.lower()
         for email in chain(self.users, self.aliases):
             if email.localpart.lower() == localpart:
+                return True
+        if not safe:
+            return False
+
+        storage_localpart = snappymail_storage_localpart(localpart)
+        if any(
+            snappymail_storage_localpart(user.localpart) == storage_localpart
+            for user in self.users
+        ):
+            return True
+
+        delimiters = os.environ.get('RECIPIENT_DELIMITER', '')
+        if not delimiters:
+            return False
+
+        def base_localpart(value):
+            return next(
+                (value[:index] for index, char in enumerate(value) if char in delimiters),
+                None,
+            )
+
+        requested_base = base_localpart(localpart)
+        for user in self.users:
+            existing = user.localpart.lower()
+            existing_base = base_localpart(existing)
+            if ((requested_base is not None and requested_base == existing)
+                    or existing_base == localpart):
                 return True
         return False
 
@@ -541,19 +608,25 @@ class Email(object):
         sqlalchemy.event.listen(cls.localpart, 'set', cls._update_localpart, propagate=True, retval=True)
         sqlalchemy.event.listen(cls.domain_name, 'set', cls._update_domain_name, propagate=True)
 
-    def sendmail(self, subject, body):
+    def sendmail(self, subject, body, *, html_body=None):
         """ send an email to the address """
         try:
             f_addr = f'{app.config["POSTMASTER"]}@{idna.encode(app.config["DOMAIN"]).decode("ascii")}'
             with smtplib.LMTP(host=app.config['FRONT_ADDRESS'], port=2525) as lmtp:
                 to_address = f'{self.localpart}@{idna.encode(self.domain_name).decode("ascii")}'
-                msg = text.MIMEText(body)
+                if html_body is None:
+                    msg = text.MIMEText(body, 'plain', 'utf-8')
+                else:
+                    msg = multipart.MIMEMultipart('alternative')
+                    msg.attach(text.MIMEText(body, 'plain', 'utf-8'))
+                    msg.attach(text.MIMEText(html_body, 'html', 'utf-8'))
                 msg['Subject'] = subject
                 msg['From'] = f_addr
                 msg['To'] = to_address
                 lmtp.sendmail(f_addr, [to_address], msg.as_string())
             return True
-        except smtplib.SMTPException:
+        except (smtplib.SMTPException, OSError):
+            app.logger.exception("Message delivery failed for %s", self.email)
             return False
 
     @classmethod
@@ -573,7 +646,8 @@ class Email(object):
         return f'{localpart}{detail}@{domain_name}'
 
     @classmethod
-    def resolve_destination(cls, localpart, domain_name, ignore_forward_keep=False):
+    def resolve_destination(cls, localpart, domain_name, ignore_forward_keep=False,
+                            include_forwarding=True):
         """ return destination for email address localpart@domain_name """
 
         localpart_stripped = None
@@ -595,7 +669,7 @@ class Email(object):
         if user:
             email = f'{localpart}@{domain_name}'
 
-            if not user.forward_enabled:
+            if not user.forward_enabled or not include_forwarding:
                 return [email]
 
             destination = user.forward_destination
@@ -622,12 +696,50 @@ class Email(object):
 
         return None
 
+    @classmethod
+    def resolve_mailboxes(cls, address, seen=None):
+        """Resolve an address through aliases and forwards to local mailboxes."""
+        if not isinstance(address, str) or address.count('@') != 1:
+            return []
+        localpart, domain_name = cls.resolve_domain(address.strip().lower())
+        if not localpart or not db.session.get(Domain, domain_name):
+            return []
+
+        address = f'{localpart}@{domain_name}'.lower()
+        seen = set() if seen is None else seen
+        if address in seen:
+            return []
+        seen.add(address)
+
+        destinations = cls.resolve_destination(localpart, domain_name)
+        if destinations is None:
+            return []
+
+        mailboxes = {}
+        if address in {destination.strip().lower() for destination in destinations
+                       if isinstance(destination, str)}:
+            mailbox = User.get(address)
+            if not mailbox and (delimiters := os.environ.get('RECIPIENT_DELIMITER')):
+                stripped = next((index for index, char in enumerate(localpart)
+                                 if char in delimiters), None)
+                if stripped is not None:
+                    mailbox = User.get(f'{localpart[:stripped]}@{domain_name}')
+            if mailbox:
+                mailboxes[mailbox.email.lower()] = mailbox
+        for destination in destinations:
+            if not isinstance(destination, str) or destination.count('@') != 1:
+                continue
+            for resolved in cls.resolve_mailboxes(destination, seen):
+                mailboxes[resolved.email.lower()] = resolved
+        return list(mailboxes.values())
+
 
 class User(Base, Email):
     """ A user is an email address that has a password to access a mailbox.
     """
 
     __tablename__ = 'user'
+    __table_args__ = (db.Index('ix_user_domain_name', 'domain_name'),)
     _ctx = None
     _credential_cache = {}
 
@@ -636,6 +748,8 @@ class User(Base, Email):
     password = db.Column(db.String(255), nullable=False)
     quota_bytes = db.Column(db.BigInteger, nullable=False, default=10**9)
     quota_bytes_used = db.Column(db.BigInteger, nullable=False, default=0)
+    # Stable Unix identity used by Dovecot for per-mailbox filesystem isolation.
+    dovecot_uid = db.Column(db.Integer, unique=True, nullable=False, default=_new_dovecot_uid)
     global_admin = db.Column(db.Boolean, nullable=False, default=False)
     enabled = db.Column(db.Boolean, nullable=False, default=True)
 
@@ -651,25 +765,31 @@ class User(Base, Email):
     reply_enabled = db.Column(db.Boolean, nullable=False, default=False)
     reply_subject = db.Column(db.String(255), nullable=True, default=None)
     reply_body = db.Column(db.Text, nullable=True, default=None)
+    reply_body_html = db.Column(db.Text, nullable=True)
     reply_startdate = db.Column(db.Date, nullable=False,
         default=date(1900, 1, 1))
     reply_enddate = db.Column(db.Date, nullable=False,
         default=date(2999, 12, 31))
 
     # Settings
+    webmail_preference = db.Column(db.String(32), nullable=True)
     displayed_name = db.Column(db.String(160), nullable=False, default='')
     spam_enabled = db.Column(db.Boolean, nullable=False, default=True)
     spam_mark_as_read = db.Column(db.Boolean, nullable=False, default=True)
     spam_threshold = db.Column(db.Integer, nullable=False, default=lambda:int(app.config.get("DEFAULT_SPAM_THRESHOLD", 80)))
     change_pw_next_login = db.Column(db.Boolean, nullable=False, default=False)
+    passkey_enroll_next_login = db.Column(db.Boolean, nullable=False, default=False)
     gpg_key = db.Column(db.Text, nullable=True)
 
     passkeys = db.relationship('Passkey', back_populates='user', cascade='all, delete-orphan')
 
     # Flask-login attributes
     is_authenticated = True
-    is_active = True
     is_anonymous = False
+
+    @property
+    def is_active(self):
+        return self.enabled
 
     def get_id(self):
         """ return users email address """
@@ -685,6 +805,33 @@ class User(Base, Email):
             return ','.join(result)
         else:
             return self.email
+
+    @validates('reply_body')
+    def _plain_reply_changed(self, key, value):
+        # Existing API/CLI clients write plain text; discard stale formatting.
+        if value != self.reply_body:
+            self.reply_body_html = None
+        return value
+
+    @validates('reply_body_html')
+    def _formatted_reply_changed(self, key, value):
+        if not value:
+            return None
+        from mailu.announcements import sanitize
+        html, plain = sanitize(value)
+        self.reply_body = plain
+        return html
+
+    @property
+    def reply_mime(self):
+        if not self.reply_body_html:
+            return None
+        # Stable MIME preserves Sieve vacation duplicate suppression across requests.
+        boundary = 'mailu-vacation-' + hashlib.sha256(((self.reply_body or '') + '\0' + self.reply_body_html).encode()).hexdigest()[:32]
+        message = multipart.MIMEMultipart('alternative', boundary=boundary)
+        message.attach(text.MIMEText(self.reply_body or '', 'plain', 'utf-8'))
+        message.attach(text.MIMEText(self.reply_body_html, 'html', 'utf-8'))
+        return message.as_string()
 
     @property
     def reply_active(self):
@@ -775,6 +922,9 @@ in clear-text regardless of the presence of the cache.
 set() containing the sessions to keep
         """
         self.password = password if raw else User.get_password_context().hash(password)
+        if sqlalchemy.inspect(self).persistent:
+            from mailu.oauth2 import force_user_reauthentication
+            force_user_reauthentication(self, 'password changed')
         if keep_sessions is not True and self.email is not None:
             utils.MailuSessionExtension.prune_sessions(uid=self.email, keep=keep_sessions)
 
@@ -805,10 +955,30 @@ set() containing the sessions to keep
         return db.session.get(cls, email)
 
     @classmethod
+    def get_active(cls, email):
+        """Load a user only while the account is enabled for web sessions."""
+        user = cls.get(email)
+        return user if user and user.enabled else None
+
+    @classmethod
     def login(cls, email, password):
         """ login user when enabled and password is valid """
         user = db.session.get(cls, email)
-        return user if (user and user.enabled and user.check_password(password)) else None
+        return user if (
+            user and user.enabled
+            and not app.config.get('PASSKEY_REQUIRED', False)
+            and not user.passkeys
+            and user.check_password(password)
+        ) else None
+
+
+@sqlalchemy.event.listens_for(User.enabled, 'set', active_history=True)
+def _end_sessions_when_disabled(user, value, oldvalue, _initiator):
+    """ Revoke web sessions and OAuth grants so re-enabling does not revive them. """
+    if oldvalue is True and value is False and sqlalchemy.inspect(user).persistent:
+        from mailu.oauth2 import force_user_reauthentication
+        force_user_reauthentication(user, 'account disabled')
+        utils.MailuSessionExtension.prune_sessions(uid=user.email)
 
 
 class WkdKey(Base):
@@ -833,14 +1003,37 @@ def wkd_hash(localpart):
 class Passkey(Base):
     __tablename__ = 'passkey'
 
-    credential_id = db.Column(db.LargeBinary(1023), primary_key=True)
+    credential_id = db.Column(db.LargeBinary(1023).with_variant(sqlalchemy.VARBINARY(1023), 'mysql', 'mariadb'), primary_key=True)
     user_email = db.Column(db.String(255), db.ForeignKey('user.email', ondelete='CASCADE'), nullable=False, index=True)
     public_key = db.Column(db.LargeBinary, nullable=False)
     sign_count = db.Column(db.BigInteger, nullable=False, default=0)
     aaguid = db.Column(db.String(36), nullable=False)
     device_bound = db.Column(db.Boolean, nullable=True, default=None)
+    user_verified = db.Column(db.Boolean, nullable=True)
+    user_present = db.Column(db.Boolean, nullable=True)
+    backup_eligible = db.Column(db.Boolean, nullable=True)
+    attestation_format = db.Column(db.String(32), nullable=True)
+    credential_device_type = db.Column(db.String(16), nullable=True)
+    backed_up = db.Column(db.Boolean, nullable=True)
+    last_used_at = db.Column(db.DateTime(timezone=True), nullable=True)
     name = db.Column(db.String(255), nullable=False, default='')
     user = db.relationship('User', back_populates='passkeys')
+
+
+class AccountSetupToken(Base):
+    """A short-lived, single-use grant to set an account password or passkey."""
+
+    __tablename__ = 'passkey_enrollment'
+
+    token_hash = db.Column(db.String(64), primary_key=True)
+    user_email = db.Column(db.String(255), db.ForeignKey('user.email', ondelete='CASCADE'), nullable=False, index=True)
+    expires_at = db.Column(db.DateTime(timezone=True), nullable=False)
+    user = db.relationship('User')
+
+
+# Keep the old Python name for integrations while the existing database table
+# is still named passkey_enrollment.
+PasskeyEnrollment = AccountSetupToken
 
 
 class Alias(Base, Email):
@@ -1009,6 +1202,58 @@ class Token(Base):
         return f'<Token #{self.id}: {self.comment or self.ip or self.password}>'
 
 
+class OAuth2AuthorizationCode(Base):
+    """One-time, PKCE-bound authorization code for a native mail client."""
+
+    __tablename__ = 'oauth2_authorization_code'
+
+    code_hash = db.Column(db.String(64), primary_key=True)
+    user_email = db.Column(db.String(255), db.ForeignKey(User.email, ondelete='CASCADE'), nullable=False, index=True)
+    user = db.relationship(User, backref=db.backref('oauth2_authorization_codes', cascade='all, delete-orphan'))
+    client_id = db.Column(db.String(80), nullable=False)
+    redirect_uri = db.Column(db.String(2048), nullable=False)
+    scope = db.Column(db.String(255), nullable=False)
+    code_challenge = db.Column(db.String(128), nullable=False)
+    expires_at = db.Column(db.Integer, nullable=False, index=True)
+
+
+class OAuth2Grant(Base):
+    """Revocable OAuth access and refresh tokens for one authorized client."""
+
+    __tablename__ = 'oauth2_grant'
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_email = db.Column(db.String(255), db.ForeignKey(User.email, ondelete='CASCADE'), nullable=False, index=True)
+    user = db.relationship(User, backref=db.backref('oauth2_grants', cascade='all, delete-orphan'))
+    grant_id = db.Column(
+        db.String(22), nullable=False, unique=True,
+        default=lambda: secrets.token_urlsafe(16),
+    )
+    client_id = db.Column(db.String(80), nullable=False)
+    token_generation = db.Column(db.Integer, nullable=False, default=0)
+    scope = db.Column(db.String(255), nullable=False)
+    access_expires_at = db.Column(db.Integer, nullable=False, index=True)
+    refresh_expires_at = db.Column(db.Integer, nullable=True, index=True)
+    client_name = db.Column(db.String(120), nullable=False, default='Mail app')
+    last_refresh_at = db.Column(db.Integer, nullable=True)
+
+    @property
+    def access_expiration(self):
+        return datetime.fromtimestamp(self.access_expires_at, timezone.utc)
+
+    @property
+    def last_refresh(self):
+        return datetime.fromtimestamp(self.last_refresh_at, timezone.utc) if self.last_refresh_at else None
+
+    @property
+    def last_token_rotation(self):
+        if self.last_refresh_at:
+            return datetime.fromtimestamp(self.last_refresh_at, timezone.utc)
+        return self.access_expiration - timedelta(
+            seconds=app.config['OAUTH2_ACCESS_TOKEN_TTL'],
+        )
+
+
 class Fetch(Base):
     """ A fetched account is a remote POP/IMAP account fetched into a local
     account.
@@ -1021,7 +1266,7 @@ class Fetch(Base):
         nullable=False)
     user = db.relationship(User,
         backref=db.backref('fetches', cascade='all, delete-orphan'))
-    protocol = db.Column(db.Enum('imap', 'pop3'), nullable=False)
+    protocol = db.Column(db.Enum('imap', 'pop3', name='enum_protocol'), nullable=False)
     host = db.Column(db.String(255), nullable=False)
     port = db.Column(db.Integer, nullable=False)
     tls = db.Column(db.Boolean, nullable=False, default=False)
@@ -1207,11 +1452,15 @@ class MailuConfig:
     def __init__(self):
 
         # section-name -> attr
-        self._sections = {
-            name: getattr(self, name)
-            for name in dir(self)
-            if isinstance(getattr(self, name), self.MailuCollection)
-        }
+        self._sections = {}
+        for name, collection in vars(type(self)).items():
+            if isinstance(collection, self.MailuCollection):
+                # Keep cached database rows local to this config export/import.
+                # Sharing these class-level collections leaks one app context's
+                # rows into later config operations.
+                section = self.MailuCollection(collection.model)
+                setattr(self, name, section)
+                self._sections[name] = section
 
         # known models
         self._models = tuple(section.model for section in self._sections.values())
@@ -1288,7 +1537,17 @@ class MailuConfig:
         db.session.flush()
 
     def check(self):
-        """ check for duplicate domain names """
+        """Check the imported configuration for invalid domain references."""
+        with db.session.no_autoflush:
+            domain_names = {domain.name for domain in self.domain}
+            for collection in (self.user, self.alias):
+                for item in collection:
+                    if item.domain_name not in domain_names:
+                        raise ValueError(
+                            f'{item.__class__.__name__} {item.email!r} refers to '
+                            f'missing domain {item.domain_name!r}'
+                        )
+
         dup = set()
         for fqdn in chain(
             db.session.query(Domain.name),

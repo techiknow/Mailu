@@ -6,8 +6,12 @@ then
 	exit 1
 fi
 
-tee >(rspamc -t 3 -h $RSPAMD_HOST -P mailu learn_ham /dev/stdin||true) \
-       >(rspamc -t 3 -h $RSPAMD_HOST -P mailu -f 11 fuzzy_del /dev/stdin||true) \
-       >(rspamc -t 3 -h $RSPAMD_HOST -P mailu -f 13 fuzzy_add /dev/stdin||true) > /dev/null
+# Sieve execute uses stdout for returned data; keep the helper response empty.
+tee >(rspamc -t 3 -h $RSPAMD_HOST -P mailu learn_ham /dev/stdin >/dev/null||true) \
+       >(msg=$(cat; echo x); msg=${msg%x}
+           # fuzzy_del removes the whole hash whatever the flag, so it must finish before fuzzy_add
+           # NUL bytes are dropped here (shell variables can't hold them); rspamd normalises the text anyway
+           printf '%s' "$msg" | rspamc -t 3 -h $RSPAMD_HOST -P mailu -f 11 fuzzy_del >/dev/null||true
+           printf '%s' "$msg" | rspamc -t 3 -h $RSPAMD_HOST -P mailu -f 13 fuzzy_add >/dev/null||true) > /dev/null
 
 wait

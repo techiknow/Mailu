@@ -43,15 +43,15 @@ assets="${admin}/assets"
 cd "${tmp}"
 
 # base
-cp "${base}"/requirements-* .
-cp -r "${base}"/libs .
+cp "${base}"/requirements-* "${base}"/{supervisor-healthcheck,download-github-asset} .
+cp -r "${base}"/{libs,dovecot-aports} .
 sed -E '/^#/d;s:^FROM system$:FROM system AS base:' "${base}/Dockerfile" >Dockerfile
 
 # assets
 cp "${assets}/package.json" .
 cp -r "${assets}/assets" ./assets
 sed '/new compress/,/}),/d' <"${assets}/webpack.config.js" >webpack.config.js
-sed -E '/^#/d;s:^(FROM [^ ]+$):\1 AS assets:' "${assets}/Dockerfile" >>Dockerfile
+sed -E '/^#/d;s:^(FROM .+)$:\1 AS assets:' "${assets}/Dockerfile" >>Dockerfile
 
 # admin
 sed -E '/^#/d;/^(COPY|EXPOSE|HEALTHCHECK|VOLUME|CMD) /d; s:^(.* )[^ ]*pybabel[^\\]*(.*):\1true \2:' "${admin}/Dockerfile" >>Dockerfile
@@ -87,7 +87,7 @@ ENV \
     WEBMAIL_ADDRESS="127.0.0.1" \
     WEBDAV_ADDRESS="127.0.0.1"
 
-CMD ["/bin/bash", "-c", "flask db upgrade &>/dev/null && flask mailu admin '${DEV_ADMIN/@*}' '${DEV_ADMIN#*@}' '${DEV_PASSWORD}' --mode ifmissing >/dev/null; flask --debug run --host=0.0.0.0 --port=8080"]
+CMD ["/bin/bash", "-c", "flask db upgrade &>/dev/null && flask mailu user add '${DEV_ADMIN}' '${DEV_PASSWORD}' >/dev/null && flask mailu admin add '${DEV_ADMIN}' >/dev/null; flask --debug run --host=0.0.0.0 --port=8080"]
 EOF
 
 # build

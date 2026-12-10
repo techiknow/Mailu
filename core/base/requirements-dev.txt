@@ -25,13 +25,12 @@ hyperframe
 idna
 itsdangerous
 limits
-mariadb
 marshmallow
 marshmallow-sqlalchemy
-mysql-connector-python
 passlib
-psycopg2-binary
+pg8000
 Pygments
+PyMySQL
 python-gnupg
 PyYAML
 redis

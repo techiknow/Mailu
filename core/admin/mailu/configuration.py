@@ -1,4 +1,8 @@
 import os
+import ssl
+
+import sqlalchemy
+from socrate.system import parse_bool
 
 from datetime import timedelta
 import ipaddress
@@ -35,6 +39,9 @@ DEFAULT_CONFIG = {
     'STATS_ENDPOINT': None,
     # Common configuration variables
     'SECRET_KEY': 'changeMe',
+    'QUARANTINE_KEY': '',
+    'QUARANTINE_RETENTION_DAYS': 90,
+    'QUARANTINE_MAX_MESSAGE_BYTES': 52428800,
     'DOMAIN': 'mailu.io',
     'HOSTNAMES': 'mail.mailu.io,alternative.mailu.io,yetanother.mailu.io',
     'POSTMASTER': 'postmaster',
@@ -68,17 +75,14 @@ DEFAULT_CONFIG = {
     'SITENAME': 'Mailu',
     'WEBSITE': 'https://mailu.io',
     'ADMIN': 'none',
-    'WEB_ADMIN': '/admin',
-    'WEB_WEBMAIL': '/webmail',
-    'WEBMAIL': 'none',
+    'WEBMAIL_AVAILABLE': 'roundcube,snappymail',
     'RECAPTCHA_PUBLIC_KEY': '',
     'RECAPTCHA_PRIVATE_KEY': '',
     'LOGO_URL': None,
     'LOGO_BACKGROUND': None,
     # Advanced settings
-    'AUTH_REQUIRE_TOKENS': False,
+    'AUTH_REQUIRE_TOKENS': True,
     'API': False,
-    'WEB_API': '/api',
     'API_TOKEN': None,
     'FULL_TEXT_SEARCH': 'en',
     'FULL_TEXT_SEARCH_ATTACHMENTS': False,
@@ -88,6 +92,12 @@ DEFAULT_CONFIG = {
     'PERMANENT_SESSION_LIFETIME': 30*24*3600,
     'SESSION_COOKIE_SECURE': None,
     'PASSKEY_RP_ID': '',
+    'PASSKEY_REQUIRED': False,
+    'PQC_SAFE': False,
+    'ACCOUNT_SETUP_TOKEN_TTL': 7 * 24 * 3600,
+    'OAUTH2_ACCESS_TOKEN_TTL': 24 * 3600,
+    'OAUTH2_REFRESH_TOKEN_TTL': 90 * 24 * 3600,
+    'OAUTH2_REFRESH_TOKEN_IDLE': 7 * 24 * 3600,
     'CREDENTIAL_ROUNDS': 13,
     'TLS_PERMISSIVE': True,
     'TZ': 'Etc/UTC',
@@ -99,8 +109,37 @@ DEFAULT_CONFIG = {
     'PROXY_AUTH_LOGOUT_URL': None,
     'SUBNET': '192.168.203.0/24',
     'SUBNET6': None,
-    'WEBDAV': '',
+    'WEBDAV': 'none',
 }
+
+MYSQL_DIALECTS = {'mysql', 'mariadb'}
+REPLACED_MYSQL_DRIVERS = {'', 'mysqldb', 'mysqlconnector', 'mariadbconnector'}
+POSTGRESQL_DIALECTS = {'postgresql', 'postgres'}
+REPLACED_POSTGRESQL_DRIVERS = {'', 'psycopg', 'psycopg2'}
+
+
+def pg8000_ssl_options(uri):
+    """ Turn libpq's sslmode and sslrootcert URL options, which pg8000 does
+    not accept, into the SSL context pg8000 expects.
+    """
+    url = sqlalchemy.engine.make_url(uri)
+    query = dict(url.query)
+    mode = query.pop('sslmode', None)
+    root_cert = query.pop('sslrootcert', None)
+    if mode is None and root_cert is None:
+        return uri, {}
+    url = url.set(query=query).render_as_string(hide_password=False)
+    if mode in ('disable', 'allow', 'prefer'):
+        return url, {}
+    context = ssl.create_default_context(cafile=root_cert)
+    if mode == 'require' and root_cert is None:
+        # libpq's "require" encrypts without checking the certificate.
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    elif mode == 'verify-ca':
+        context.check_hostname = False
+    return url, {'ssl_context': context}
+
 
 class ConfigManager:
     """ Naive configuration manager that uses environment only
@@ -108,8 +147,8 @@ class ConfigManager:
 
     DB_TEMPLATES = {
         'sqlite': 'sqlite:////{SQLITE_DATABASE_FILE}',
-        'postgresql': 'postgresql://{DB_USER}:{DB_PW}@{DB_HOST}/{DB_NAME}{DB_APPENDIX}',
-        'mysql': 'mysql+mysqlconnector://{DB_USER}:{DB_PW}@{DB_HOST}/{DB_NAME}{DB_APPENDIX}',
+        'postgresql': 'postgresql+pg8000://{DB_USER}:{DB_PW}@{DB_HOST}/{DB_NAME}{DB_APPENDIX}',
+        'mysql': 'mysql+pymysql://{DB_USER}:{DB_PW}@{DB_HOST}/{DB_NAME}{DB_APPENDIX}',
     }
 
     def __init__(self):
@@ -125,11 +164,7 @@ class ConfigManager:
             return os.environ.get(key, value)
 
     def __coerce_value(self, value):
-        if isinstance(value, str) and value.lower() in ('true','yes'):
-            return True
-        elif isinstance(value, str) and value.lower() in ('false', 'no'):
-            return False
-        return value
+        return parse_bool(value, value)
 
     def init_app(self, app):
         # get current app config
@@ -143,11 +178,51 @@ class ConfigManager:
             key: self.__coerce_value(self.__get_env(key, value))
             for key, value in DEFAULT_CONFIG.items()
         })
+        self.config.update(WEB_ADMIN='/admin', WEB_WEBMAIL='/webmail', WEB_API='/api')
+        self.config['ACCOUNT_SETUP_TOKEN_TTL'] = int(
+            self.config['ACCOUNT_SETUP_TOKEN_TTL'],
+        )
+        self.config['OAUTH2_REFRESH_TOKEN_TTL'] = int(
+            self.config['OAUTH2_REFRESH_TOKEN_TTL'],
+        )
+        self.config['OAUTH2_ACCESS_TOKEN_TTL'] = int(
+            self.config['OAUTH2_ACCESS_TOKEN_TTL'],
+        )
+        self.config['OAUTH2_REFRESH_TOKEN_IDLE'] = int(
+            self.config['OAUTH2_REFRESH_TOKEN_IDLE'],
+        )
+        if self.config['OAUTH2_REFRESH_TOKEN_TTL'] <= 0:
+            raise ValueError('OAUTH2_REFRESH_TOKEN_TTL must be a positive number of seconds')
+        if self.config['OAUTH2_ACCESS_TOKEN_TTL'] <= 0:
+            raise ValueError('OAUTH2_ACCESS_TOKEN_TTL must be a positive number of seconds')
+        if self.config['OAUTH2_REFRESH_TOKEN_IDLE'] <= 0:
+            raise ValueError('OAUTH2_REFRESH_TOKEN_IDLE must be a positive number of seconds')
+        self.config['QUARANTINE_RETENTION_DAYS'] = int(self.config['QUARANTINE_RETENTION_DAYS'])
+        self.config['QUARANTINE_MAX_MESSAGE_BYTES'] = int(self.config['QUARANTINE_MAX_MESSAGE_BYTES'])
 
         # automatically set the sqlalchemy string
         if self.config['DB_FLAVOR']:
             template = self.DB_TEMPLATES[self.config['DB_FLAVOR']]
             self.config['SQLALCHEMY_DATABASE_URI'] = template.format(**self.config)
+
+        # pg8000 and PyMySQL are the only database drivers in the images.
+        # Older settings may name another one (a bare postgresql:// means
+        # psycopg2, a bare mysql:// means mysqlclient).
+        uri = self.config['SQLALCHEMY_DATABASE_URI'] or ''
+        scheme, separator, rest = uri.partition('://')
+        dialect, _, driver = scheme.partition('+')
+        if separator and dialect in MYSQL_DIALECTS and driver in REPLACED_MYSQL_DRIVERS:
+            uri = f'{dialect}+pymysql://{rest}'
+        if separator and dialect in POSTGRESQL_DIALECTS and driver in REPLACED_POSTGRESQL_DRIVERS:
+            uri = f'postgresql+pg8000://{rest}'
+        if uri.startswith('postgresql+pg8000://'):
+            uri, connect_args = pg8000_ssl_options(uri)
+            if connect_args:
+                engine_options = dict(self.config.get('SQLALCHEMY_ENGINE_OPTIONS') or {})
+                engine_options['connect_args'] = {**engine_options.get('connect_args', {}), **connect_args}
+                self.config['SQLALCHEMY_ENGINE_OPTIONS'] = engine_options
+        if separator:
+            self.config['SQLALCHEMY_DATABASE_URI'] = uri
 
         if not self.config.get('RATELIMIT_STORAGE_URL'):
             self.config['RATELIMIT_STORAGE_URL'] = f'redis://{self.config["REDIS_ADDRESS"]}/2'
@@ -168,6 +243,13 @@ class ConfigManager:
         hostnames = [host.strip() for host in self.config['HOSTNAMES'].split(',')]
         self.config['HOSTNAMES'] = ','.join(hostnames)
         self.config['HOSTNAME'] = hostnames[0]
+        oauth2_scheme = 'http' if self.config['TLS_FLAVOR'] == 'notls' else 'https'
+        self.config['OAUTH2_ISSUER'] = f"{oauth2_scheme}://{self.config['HOSTNAME']}"
+        oauth2_prefix = f"{self.config['WEB_ADMIN'].rstrip('/')}/oauth2"
+        self.config['OAUTH2_AUTH_URL'] = f"{self.config['OAUTH2_ISSUER']}{oauth2_prefix}/authorize"
+        self.config['OAUTH2_TOKEN_URL'] = f"{self.config['OAUTH2_ISSUER']}{oauth2_prefix}/token"
+        self.config['OAUTH2_CLIENT_ID'] = 'mailu'
+        self.config['OAUTH2_SCOPE'] = 'imap smtp pop3 sieve offline_access'
         self.config['DEFAULT_SPAM_THRESHOLD'] = int(self.config['DEFAULT_SPAM_THRESHOLD'])
         self.config['ANONMAIL_MAX_RETRIES'] = int(self.config['ANONMAIL_MAX_RETRIES'])
         self.config['PROXY_AUTH_WHITELIST'] = set(ipaddress.ip_network(cidr, False) for cidr in (cidr.strip() for cidr in self.config['PROXY_AUTH_WHITELIST'].split(',')) if cidr)
