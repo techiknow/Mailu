@@ -1,50 +1,248 @@
 services:
-  mailu-admin:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: mailu-admin-local:latest
-    container_name: mailu-admin-local
-    restart: unless-stopped
-    read_only: false
+
+  # Front-end reverse proxy (handles Mailu + parent website on the same VM)
+  reverse-proxy:
+    image: traefik:v2.11
+    restart: always
+    command:
+      - "--providers.docker=true"
+      - "--providers.docker.exposedbydefault=false"
+      - "--providers.docker.allowEmptyServices=true"
+      - "--entrypoints.web.address=:80"
+      - "--entrypoints.websecure.address=:443"
+      - "--entrypoints.smtp.address=:25"
+      - "--entrypoints.submissions.address=:465"
+      - "--entrypoints.imaps.address=:993"
+      # TLS-ALPN-01 cert resolver for parent website & other web apps
+      # (HTTP-01 is reserved exclusively for Mailu)
+      - "--certificatesresolvers.letsencrypt.acme.email=${ACME_EMAIL:?Set ACME_EMAIL in .env}"
+      - "--certificatesresolvers.letsencrypt.acme.storage=/letsencrypt/acme.json"
+      - "--certificatesresolvers.letsencrypt.acme.httpchallenge=false"
+      - "--certificatesresolvers.letsencrypt.acme.tlschallenge=true"
+    ports:
+      - "25:25"
+      - "80:80"
+      - "443:443"
+      - "465:465"
+      - "993:993"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /mailu/letsencrypt:/letsencrypt
+    networks:
+      - default
+      - traefik-proxy
+
+  # Internal DNS resolver (required for Rspamd DNSBL queries)
+  resolver:
+    image: mailu/unbound:local
+    restart: always
+    env_file: .env
+    logging:
+      driver: journald
+      options:
+        tag: mailu-resolver
+    networks:
+      default:
+        ipv4_address: 192.168.203.254
+
+  redis:
+    image: redis:alpine
+    restart: always
+    volumes:
+      - /mailu/redis:/data
+    depends_on:
+      - resolver
+    dns:
+      - 192.168.203.254
+
+  front:
+    image: mailu/nginx:local
+    restart: always
+    env_file: .env
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
     cap_add:
-      - CHOWN
+      - NET_BIND_SERVICE
+      - DAC_OVERRIDE
       - SETUID
       - SETGID
-      - DAC_OVERRIDE
-    environment:
-      - SECRET_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-      - DOMAIN=local.test
-      - HOSTNAMES=mail.local.test
-      - DISABLE_STATISTICS=True
-      - BYPASS_DNS_CHECK=True
-      - TLS_FLAVOR=notls
-      - BIND_ADDRESS4=127.0.0.1
-      - SUBNET=172.28.0.0/24
-      - LOG_LEVEL=INFO
-      - INITIAL_ADMIN_ACCOUNT=admin
-      - INITIAL_ADMIN_DOMAIN=local.test
-      - INITIAL_ADMIN_PW=AdminPass123!Safe
-      - INITIAL_ADMIN_MODE=ifmissing
+      - FSETID
+      - SYS_CHROOT
+      - CHOWN
+      - KILL
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 524288
+    logging:
+      driver: journald
+      options:
+        tag: mailu-front
+    volumes:
+      - /mailu/certs:/certs
+      - /mailu/overrides/nginx:/overrides:ro
+    depends_on:
+      - resolver
+    dns:
+      - 192.168.203.254
+    healthcheck:
+      test: ["NONE"]
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=mailu_default"
+
+      # HTTP-01 ACME challenges + Mailu HTTP -> HTTPS redirect
+      - "traefik.http.routers.mailu-web.rule=Host(`${MAIL_HOSTNAME:?Set MAIL_HOSTNAME in .env}`) || PathPrefix(`/.well-known/acme-challenge/`)"
+      - "traefik.http.routers.mailu-web.entrypoints=web"
+      - "traefik.http.services.mailu-web.loadbalancer.server.port=80"
+
+      # HTTPS passthrough (add autoconfig/mta-sts FQDNs here if used)
+      - "traefik.tcp.routers.mailu-websecure.rule=HostSNI(`${MAIL_HOSTNAME:?Set MAIL_HOSTNAME in .env}`)"
+      - "traefik.tcp.routers.mailu-websecure.entrypoints=websecure"
+      - "traefik.tcp.routers.mailu-websecure.tls.passthrough=true"
+      - "traefik.tcp.routers.mailu-websecure.service=mailu-websecure"
+      - "traefik.tcp.services.mailu-websecure.loadbalancer.server.port=443"
+      - "traefik.tcp.services.mailu-websecure.loadbalancer.proxyProtocol.version=2"
+
+      # SMTP (25)
+      - "traefik.tcp.routers.mailu-smtp.rule=HostSNI(`*`)"
+      - "traefik.tcp.routers.mailu-smtp.entrypoints=smtp"
+      - "traefik.tcp.routers.mailu-smtp.service=mailu-smtp"
+      - "traefik.tcp.services.mailu-smtp.loadbalancer.server.port=25"
+      - "traefik.tcp.services.mailu-smtp.loadbalancer.proxyProtocol.version=2"
+
+      # SMTPS (465)
+      - "traefik.tcp.routers.mailu-submissions.rule=HostSNI(`*`)"
+      - "traefik.tcp.routers.mailu-submissions.entrypoints=submissions"
+      - "traefik.tcp.routers.mailu-submissions.service=mailu-submissions"
+      - "traefik.tcp.services.mailu-submissions.loadbalancer.server.port=465"
+      - "traefik.tcp.services.mailu-submissions.loadbalancer.proxyProtocol.version=2"
+
+      # IMAPS (993)
+      - "traefik.tcp.routers.mailu-imaps.rule=HostSNI(`*`)"
+      - "traefik.tcp.routers.mailu-imaps.entrypoints=imaps"
+      - "traefik.tcp.routers.mailu-imaps.service=mailu-imaps"
+      - "traefik.tcp.services.mailu-imaps.loadbalancer.server.port=993"
+      - "traefik.tcp.services.mailu-imaps.loadbalancer.proxyProtocol.version=2"
+
+  admin:
+    image: mailu/admin:local
+    restart: always
+    env_file: .env
+    logging:
+      driver: journald
+      options:
+        tag: mailu-admin
+    # Localhost-only binding for SSH tunnel access (since ADMIN=false)
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
-      - ./sandbox_data:/data
-      - ./sandbox_dkim:/dkim
-    networks:
-      - local_isolated_net
-    healthcheck:
-      test: ["CMD", "curl", "-m3", "-skfLo", "/dev/null", "http://localhost:8080/ping"]
-      interval: 15s
-      timeout: 3s
-      retries: 3
-      start_period: 15s
+      - /mailu/data:/data
+      - /mailu/dkim:/dkim
+    depends_on:
+      - redis
+      - resolver
+    dns:
+      - 192.168.203.254
+
+  imap:
+    image: mailu/dovecot:local
+    restart: always
+    env_file: .env
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+      - CHOWN
+      - SETUID
+      - SETGID
+      - FOWNER
+      - DAC_OVERRIDE
+      - SYS_CHROOT
+      - KILL
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 524288
+    logging:
+      driver: journald
+      options:
+        tag: mailu-imap
+    volumes:
+      - /mailu/mail:/mail
+      - /mailu/overrides/dovecot:/overrides:ro
+    # Sieve modules are loaded from this chroot, so this mount must allow executable mappings.
+    tmpfs:
+      - /mail/usr:rw,nosuid,nodev,exec,size=128m
+    depends_on:
+      - front
+      - resolver
+    dns:
+      - 192.168.203.254
+
+  smtp:
+    image: mailu/postfix:local
+    restart: always
+    env_file: .env
+    # Keep no-new-privileges disabled here: postdrop relies on setgid execution
+    # to write to the maildrop queue.
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+      - FSETID
+      - SYS_CHROOT
+      - CHOWN
+      - KILL
+    logging:
+      driver: journald
+      options:
+        tag: mailu-smtp
+    volumes:
+      - /mailu/mailqueue:/queue
+      - /mailu/overrides/postfix:/overrides:ro
+    tmpfs:
+      - /queue/pid
+    depends_on:
+      - front
+      - resolver
+    dns:
+      - 192.168.203.254
+
+  antispam:
+    image: mailu/rspamd:local
+    hostname: antispam
+    restart: always
+    env_file: .env
+    logging:
+      driver: journald
+      options:
+        tag: mailu-antispam
+    volumes:
+      - /mailu/filter:/var/lib/rspamd
+      - /mailu/overrides/rspamd:/overrides:ro
+    depends_on:
+      - front
+      - redis
+      - resolver
+    dns:
+      - 192.168.203.254
 
 networks:
-  local_isolated_net:
+  default:
     driver: bridge
-    internal: false
+    ipam:
+      driver: default
+      config:
+        - subnet: 192.168.203.0/24
+  traefik-proxy:
+    external: true
+
