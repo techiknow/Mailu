@@ -32,7 +32,6 @@ CMD ["/bin/bash"]
 FROM system AS build
 
 ARG MAILU_DEPS=prod
-ARG SNUFFLEUPAGUS_VERSION=0.15.0
 
 ENV VIRTUAL_ENV=/app/venv
 
@@ -53,12 +52,8 @@ ENV \
   CXXFLAGS="-g -O2 -fdebug-prefix-map=/app=. -fstack-protector-strong -Wformat -Werror=format-security -fstack-clash-protection -fexceptions" \
   CFLAGS="-g -O2 -fdebug-prefix-map=/app=. -fstack-protector-strong -Wformat -Werror=format-security -fstack-clash-protection -fexceptions" \
   CPPFLAGS="-Wdate-time -D_FORTIFY_SOURCE=2" \
-  LDFLAGS="-Wl,-z,noexecstack -Wl,-z,relro -Wl,-z,now" \
-  SNUFFLEUPAGUS_URL="https://github.com/jvoisin/snuffleupagus/archive/refs/tags/v${SNUFFLEUPAGUS_VERSION}.tar.gz"
+  LDFLAGS="-Wl,-z,noexecstack -Wl,-z,relro -Wl,-z,now"
 
-# snuffleupagus' Makefile calls the unversioned "phpize", which alpine ships
-# only for its current default php -- and that moves every release. Pin both
-# wrappers to the php it builds for.
 RUN --mount=type=secret,id=github_token,required=false set -euxo pipefail \
   ;  machine="$(apk --print-arch)" \
   ; deps="build-base gcc libffi-dev python3-dev" \
@@ -84,17 +79,6 @@ RUN --mount=type=secret,id=github_token,required=false set -euxo pipefail \
   ; set -x \
   # bcrypt 4.3 builds from source on arm/v7 and uses Python's stable ABI.
   ; PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 pip install -r requirements-${MAILU_DEPS}.txt \
-  ; curl -sLo snuffleupagus.tar.gz ${SNUFFLEUPAGUS_URL} \
-  ; echo "080cf7e24d15a8650e271837030fca546e627c7a4c7317710c683282fdcb71c6  snuffleupagus.tar.gz" | sha256sum -c \
-  ; tar -xzf snuffleupagus.tar.gz \
-  ; cd snuffleupagus-${SNUFFLEUPAGUS_VERSION} \
-  ; rm -rf src/tests/*php7*/ src/tests/*session*/ src/tests/broken_configuration/ src/tests/*cookie* src/tests/upload_validation/ \
-  ; apk add --virtual .build-deps php84-dev php84-cgi php84-simplexml php84-xml pcre-dev build-base php84-pear php84-openssl re2c \
-  ; ln -sf /usr/bin/phpize84 /usr/bin/phpize \
-  ; ln -sf /usr/bin/php-config84 /usr/bin/php-config \
-  ; pecl84 install vld-beta \
-  ; make -j $(grep -c processor /proc/cpuinfo) release \
-  ; cp src/.libs/snuffleupagus.so /app \
   ; rm -rf /root/.cargo /tmp/*.pem /root/.cache
 
 # Build Alpine's Dovecot APKs with the Mailu backports. This target is used by
@@ -136,7 +120,6 @@ RUN set -eux \
 FROM system
 
 COPY --from=build /app/venv/ /app/venv/
-COPY --chown=root:root --from=build /app/snuffleupagus.so /usr/lib/php84/modules/
 COPY --from=dovecot-package-build /out/ /usr/share/mailu/dovecot-apks/
 
 ENV \
