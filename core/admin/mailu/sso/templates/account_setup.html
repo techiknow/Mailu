@@ -3,6 +3,14 @@
 {%- block title %}{% trans %}Set up your account{% endtrans %}{%- endblock %}
 
 {% block content %}
+{% if password_set %}
+<div class="alert alert-success d-flex align-items-center" role="status">
+  <i class="fa-solid fa-circle-check me-2" aria-hidden="true"></i>
+  <div>{% trans %}Password set. You can now sign in.{% endtrans %}</div>
+</div>
+<p class="text-body-secondary"><strong>{{ user.email }}</strong></p>
+<a href="{{ login_url }}" class="btn btn-primary">{% trans %}Go to sign in{% endtrans %}</a>
+{% else %}
 <p class="text-body-secondary">{% trans %}Set up sign-in for{% endtrans %} <strong>{{ user.email }}</strong>.</p>
 
 {% if user.email == demo_account_email %}
@@ -97,5 +105,6 @@
   });
 })();
 </script>
+{% endif %}
 {% endif %}
 {% endblock %}

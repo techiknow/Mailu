@@ -280,8 +280,15 @@ def account_setup_password(token):
             models.db.session.commit()
             flask_login.logout_user()
             flask.session.clear()
-            flask.flash(_('Password set. You can now sign in.'), 'success')
-            return flask.redirect(flask.url_for('sso.login'))
+            response = flask.make_response(flask.render_template(
+                'account_setup.html',
+                user=user,
+                password_set=True,
+                login_url=flask.url_for('sso.login'),
+            ))
+            response.headers['Referrer-Policy'] = 'no-referrer'
+            response.headers['Cache-Control'] = 'no-store'
+            return response
 
     return _render_account_setup(
         user, token, password_form=form,
