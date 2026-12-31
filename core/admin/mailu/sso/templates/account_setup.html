@@ -28,16 +28,19 @@
     {{ macros.form_field(password_form.submit) }}
   </form>
 </section>
+{% if config['PASSKEY_REQUIRED'] %}
 <hr>
 <section class="mt-4">
   <h2 class="h5">{% trans %}Or set up a passkey{% endtrans %}</h2>
 </section>
+{% endif %}
 {% else %}
 <div class="alert alert-info" role="status">
   {% trans %}A passkey is required for this account. Set one up to continue.{% endtrans %}
 </div>
 {% endif %}
 
+{% if config['PASSKEY_REQUIRED'] or not allow_password %}
 <form id="account-setup-passkey-form" class="form">
   {{ registration_form.hidden_tag() }}
   <div class="mb-3">
@@ -105,6 +108,7 @@
   });
 })();
 </script>
+{% endif %}
 {% endif %}
 {% endif %}
 {% endblock %}
